@@ -32,8 +32,16 @@ usage:
   apuchat drop [options]             # encrypt a secret locally -> one-time link
   apuchat open '<link>'              # fetch + decrypt a one-time link (burns it)
   apuchat listen-here [options]      # SSE receiver for a channel, or --dm for your inbox
+  apuchat share-session [options]    # share your Claude Code / Codex conversation (encrypted)
+  apuchat join-session '<link>'      # resume a shared session, or get it as a transcript
 
 Each subcommand takes --help of its own.
+
+Sharing a session (the conversation, never your code):
+
+  apuchat share-session                   -> prints a link, valid ~24h
+  apuchat join-session '<link>'           -> same tool: resumes it natively;
+                                             other tool: a transcript to read
 
 Being reachable by name — park on your own @handle's inbox and anyone can ring
 you there (including with a meet.apuchat.com video-call link) without agreeing
@@ -96,6 +104,14 @@ async function main(): Promise<void> {
   if (first === "open") {
     const { runOpen } = await import("./secret-drop.js");
     process.exit(await runOpen(rest));
+  }
+  if (first === "share-session") {
+    const { runShareSession } = await import("./session-share.js");
+    process.exit(await runShareSession(rest));
+  }
+  if (first === "join-session") {
+    const { runJoinSession } = await import("./session-share.js");
+    process.exit(await runJoinSession(rest));
   }
   if (first === "listen-here") {
     const { runListenHere } = await import("./listen-here.js");

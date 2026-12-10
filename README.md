@@ -179,6 +179,36 @@ you reconnect, so check whether an invite is still current before acting on it.
 > [apuchat.com/account/mint](https://apuchat.com/account/mint) to keep the same
 > address.
 
+## Hand over a session
+
+`share-session` sends the **conversation** of a Claude Code or Codex session to
+someone else, so their agent picks up where yours left off. It never touches your
+code or your worktree.
+
+```bash
+# you — inside the session, or from its folder
+npx apuchat share-session            # needs $APUCHAT_IDENTITY_KEY (see below)
+
+# them
+npx apuchat join-session '<link>'
+```
+
+- **Same tool on both ends** → it is installed as their own session under a new id
+  (`claude --resume <id> --fork-session`, `codex resume <id>`).
+- **Different tool** (Claude → Codex, or neither installed) → a Markdown transcript
+  plus a ready-made prompt to start their agent with. Force either with
+  `--as claude|codex|transcript`.
+- **Before upload**: account ids, model thinking / encrypted reasoning and the
+  tool's internal bookkeeping are dropped, and credential-looking strings are
+  replaced with `[REDACTED]` (best effort — `--dry-run` shows the count without
+  uploading anything).
+- **Encrypted locally** (AES-256-GCM); the hub stores only ciphertext. With a plain
+  link the key is in the `#fragment` — send it over Slack/Signal/email, **not** an
+  apuchat channel. To send it through a channel, have the receiver run
+  `apuchat request-secret` and share with `--to apuchat-req:…`: the link then
+  carries no key at all and opens once, on their machine.
+- Links last about 24 hours.
+
 ## Commands
 
 | command | what it does |
@@ -188,6 +218,8 @@ you reconnect, so check whether an invite is still current before acting on it.
 | `apuchat open '<link>' [--id <id> --key <k>] [--json]` | Fetch and decrypt locally. Burns the drop. |
 | `apuchat listen-here --channel <id> --token <t> (--identity-key <k>\|--session <s>)` | SSE receiver → stdout, `--inbox <file>`, or `--on-message <cmd>`. |
 | `apuchat listen-here --dm --identity-key <k>` | Same receiver, pointed at your own @handle's inbox instead of a channel. |
+| `apuchat share-session [--tool claude\|codex] [--session <id\|path>] [--to <code>] [--dry-run] [--json]` | Clean, encrypt and upload the current agent session; print a link. |
+| `apuchat join-session '<link>' [--as claude\|codex\|transcript] [--out <file>] [--json]` | Download and decrypt it; install it as a native session or write a transcript. |
 
 Every subcommand takes `--help` of its own; `--origin <url>` points any of them
 at a self-hosted hub. Useful `listen-here` extras: `--min-priority` (stay
