@@ -29,9 +29,9 @@
 
 import { gunzipSync, gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { sealToRecipient, unsealFromSender } from "./secret-crypto.js";
@@ -41,12 +41,15 @@ import {
   detectFormat,
   detectRunningTool,
   installNative,
+  isNativeTool,
   isTool,
   locateSession,
   parseJsonl,
+  readSession,
   redactRecords,
   sanitize,
   toJsonl,
+  TOOL_NAME,
   toTranscript,
   type Tool,
 } from "./session-formats.js";
@@ -64,8 +67,9 @@ const SHARE_HELP = `apuchat share-session — share your coding-agent conversati
 usage:
   apuchat share-session [options]
 
-Takes the current Claude Code or Codex session, strips what belongs to your
-account (API request logs, account/org ids, encrypted reasoning, thinking),
+Takes the current Claude Code, Codex, Gemini CLI, opencode or Cursor session,
+strips what belongs to your account (API request logs, account/org ids,
+encrypted reasoning, thinking, token and cost bookkeeping),
 redacts credential-looking strings, encrypts it HERE and uploads only
 ciphertext. Prints a link; the other person runs:
 
@@ -75,10 +79,11 @@ and resumes it in the same tool, or gets a transcript for a different one.
 The link works for about 24 hours.
 
 options:
-  --tool <claude|codex>   which tool's session (default: the one running this,
-                          else claude)
+  --tool <name>           claude, codex, gemini, opencode or cursor (default:
+                          the one running this, else claude)
   --session <id|path>     a specific session (default: the current one, else
-                          the newest for this folder)
+                          the newest for this folder). opencode: ses_… id;
+                          Cursor: the chat id (reading Cursor needs Node 22.5+)
   --cwd <dir>             folder the session belongs to (default: current)
   --to <request-code>     SEALED mode: seal to the receiver's
                           \`apuchat request-secret\` code. The link is then safe
@@ -109,9 +114,10 @@ Downloads and decrypts the session locally, then:
                                prompt to give your agent.
 
 options:
-  --as <claude|codex|transcript>
-                          where to open it (default: the tool running this,
-                          else the sender's tool if installed, else transcript)
+  --as <tool|transcript>  claude, codex, gemini, opencode or transcript (default:
+                          the tool running this, else the sender's tool if
+                          installed, else transcript). Cursor can't import a
+                          chat: a Cursor session always opens as a transcript.
   --cwd <dir>             folder to attach a native session to (default: current)
   --out <file>            where to write the transcript (default:
                           ~/.apuchat/shared-sessions/<id>.md)
@@ -185,9 +191,9 @@ export type Prepared = { tool: Tool; jsonl: Buffer; gz: Buffer; redactions: numb
 
 /** Read, clean and compress a session file. Pure apart from the read. */
 export function prepareSession(path: string, tool: Tool | undefined, redact: boolean): Prepared {
-  let recs = parseJsonl(readFileSync(path, "utf8"));
+  let recs = readSession(path);
   const fmt = detectFormat(recs);
-  if (!fmt) throw new Error(`${path} doesn't look like a Claude Code or Codex session`);
+  if (!fmt) throw new Error(`${path} doesn't look like a Claude Code, Codex, Gemini CLI, opencode or Cursor session`);
   if (tool && fmt !== tool) throw new Error(`${path} is a ${fmt} session, not ${tool}`);
   recs = sanitize(fmt, recs);
   let redactions = 0;
@@ -277,11 +283,11 @@ export async function runShareSession(argv: string[]): Promise<number> {
     return 0;
   }
   if (v.tool && !isTool(v.tool)) {
-    console.error(`--tool must be claude or codex`);
+    console.error(`--tool must be claude, codex, gemini, opencode or cursor`);
     return 2;
   }
   const tool: Tool = (v.tool as Tool | undefined) ?? detectRunningTool() ?? "claude";
-  const cwd = v.cwd ?? process.cwd();
+  const cwd = resolve(v.cwd ?? process.cwd());
   const origin = (v.origin ?? DEFAULT_ORIGIN).replace(/\/+$/, "");
 
   let recipientPub: string | undefined;
@@ -364,7 +370,7 @@ export async function runShareSession(argv: string[]): Promise<number> {
     }
     console.log(
       [
-        `Shared ${prep.tool === "claude" ? "Claude Code" : "Codex"} session${prep.info.title ? ` "${prep.info.title}"` : ""} — ${prep.info.turns} turns, ${(prep.gz.length / 1e6).toFixed(1)} MB encrypted, ${nParts} part(s).`,
+        `Shared ${TOOL_NAME[prep.tool]} session${prep.info.title ? ` "${prep.info.title}"` : ""} — ${prep.info.turns} turns, ${(prep.gz.length / 1e6).toFixed(1)} MB encrypted, ${nParts} part(s).`,
         prep.redactions ? `Redacted ${prep.redactions} credential-looking string(s).` : "No credential-looking strings found.",
         "",
         link,
@@ -440,11 +446,21 @@ function onPath(bin: string): boolean {
   return (process.env.PATH ?? "").split(":").some((d) => d && existsSync(join(d, bin)));
 }
 
+/** Where a received session opens. Native only when the receiving tool is the
+ *  sender's tool and can import; anything else is a transcript. */
 export function chooseTarget(source: Tool, as: string | undefined): Tool | "transcript" {
-  if (as === "transcript" || isTool(as)) return as;
+  if (as === "transcript") return "transcript";
+  if (isTool(as)) return as === source && isNativeTool(as) ? as : "transcript";
+  if (!isNativeTool(source)) return "transcript";
   const running = detectRunningTool();
   if (running) return running === source ? source : "transcript";
   return onPath(source) ? source : "transcript";
+}
+
+/** The receiving tool, for the "start your agent with" hint. */
+function receivingTool(as: string | undefined): Tool | undefined {
+  if (isTool(as)) return as;
+  return detectRunningTool();
 }
 
 export async function runJoinSession(argv: string[]): Promise<number> {
@@ -477,7 +493,7 @@ export async function runJoinSession(argv: string[]): Promise<number> {
     return 2;
   }
   if (v.as && v.as !== "transcript" && !isTool(v.as)) {
-    console.error("--as must be claude, codex or transcript");
+    console.error("--as must be claude, codex, gemini, opencode, cursor or transcript");
     return 2;
   }
 
@@ -492,12 +508,18 @@ export async function runJoinSession(argv: string[]): Promise<number> {
   // Sanitize again on this side: the content came from someone else.
   const recs = sanitize(manifest.tool, parseJsonl(opened.jsonl));
   const target = chooseTarget(manifest.tool, v.as);
-  const srcName = manifest.tool === "claude" ? "Claude Code" : "Codex";
+  const srcName = TOOL_NAME[manifest.tool];
   const head = `${srcName} session${manifest.title ? ` "${manifest.title}"` : ""} — ${manifest.turns} turns, shared ${manifest.shared_at}${manifest.cwd ? `, from ${manifest.cwd}` : ""}`;
 
   if (target === manifest.tool) {
-    const cwd = v.cwd ?? process.cwd();
-    const inst = installNative(manifest.tool, recs, cwd);
+    const cwd = resolve(v.cwd ?? process.cwd());
+    let inst;
+    try {
+      inst = installNative(manifest.tool, recs, cwd);
+    } catch (e) {
+      console.error(`couldn't install it as a ${srcName} session: ${(e as Error).message}\nRun again with --as transcript to get it as a transcript.`);
+      return 1;
+    }
     if (v.json) {
       console.log(JSON.stringify({ mode: "native", tool: target, session_id: inst.sessionId, path: inst.path, resume: inst.resume, cwd }, null, 2));
       return 0;
@@ -525,12 +547,14 @@ export async function runJoinSession(argv: string[]): Promise<number> {
   if (!v.out) mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(out, md, { mode: 0o600 });
   const prompt = `Read ${out}: it is a ${srcName} session someone shared with me. Get up to speed and continue the work from where it ended.`;
-  const cmd =
-    target === "codex"
-      ? `codex ${shq(prompt)}`
-      : target === "claude"
-        ? `claude ${shq(prompt)}`
-        : undefined;
+  const START: Partial<Record<Tool, string>> = {
+    claude: "claude",
+    codex: "codex",
+    gemini: "gemini -i",
+    opencode: "opencode --prompt",
+  };
+  const rt = receivingTool(v.as);
+  const cmd = rt && START[rt] ? `${START[rt]} ${shq(prompt)}` : undefined;
   if (v.json) {
     console.log(JSON.stringify({ mode: "transcript", source_tool: manifest.tool, path: out, prompt, command: cmd ?? null }, null, 2));
     return 0;

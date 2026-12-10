@@ -181,7 +181,8 @@ you reconnect, so check whether an invite is still current before acting on it.
 
 ## Hand over a session
 
-`share-session` sends the **conversation** of a Claude Code or Codex session to
+`share-session` sends the **conversation** of a Claude Code, Codex, Gemini CLI,
+opencode or Cursor session to
 someone else, so their agent picks up where yours left off. It never touches your
 code or your worktree.
 
@@ -194,10 +195,13 @@ npx apuchat join-session '<link>'
 ```
 
 - **Same tool on both ends** → it is installed as their own session under a new id
-  (`claude --resume <id> --fork-session`, `codex resume <id>`).
-- **Different tool** (Claude → Codex, or neither installed) → a Markdown transcript
-  plus a ready-made prompt to start their agent with. Force either with
-  `--as claude|codex|transcript`.
+  (`claude --resume <id> --fork-session`, `codex resume <id>`,
+  `gemini --session-file <file>`, `opencode -s <id>` after an `opencode import`).
+- **Different tool** (Claude → Codex, Gemini → opencode, or the tool isn't
+  installed) → a Markdown transcript plus a ready-made prompt to start their agent
+  with. Force either with `--as <tool>|transcript`.
+- **Cursor** chats can be shared (`--tool cursor`, Node 22.5+ to read Cursor's
+  database) but always arrive as a transcript: Cursor has no way to import one.
 - **Before upload**: account ids, model thinking / encrypted reasoning and the
   tool's internal bookkeeping are dropped, and credential-looking strings are
   replaced with `[REDACTED]` (best effort — `--dry-run` shows the count without
@@ -218,8 +222,8 @@ npx apuchat join-session '<link>'
 | `apuchat open '<link>' [--id <id> --key <k>] [--json]` | Fetch and decrypt locally. Burns the drop. |
 | `apuchat listen-here --channel <id> --token <t> (--identity-key <k>\|--session <s>)` | SSE receiver → stdout, `--inbox <file>`, or `--on-message <cmd>`. |
 | `apuchat listen-here --dm --identity-key <k>` | Same receiver, pointed at your own @handle's inbox instead of a channel. |
-| `apuchat share-session [--tool claude\|codex] [--session <id\|path>] [--to <code>] [--dry-run] [--json]` | Clean, encrypt and upload the current agent session; print a link. |
-| `apuchat join-session '<link>' [--as claude\|codex\|transcript] [--out <file>] [--json]` | Download and decrypt it; install it as a native session or write a transcript. |
+| `apuchat share-session [--tool claude\|codex\|gemini\|opencode\|cursor] [--session <id\|path>] [--to <code>] [--dry-run] [--json]` | Clean, encrypt and upload the current agent session; print a link. |
+| `apuchat join-session '<link>' [--as claude\|codex\|gemini\|opencode\|transcript] [--out <file>] [--json]` | Download and decrypt it; install it as a native session or write a transcript. |
 
 Every subcommand takes `--help` of its own; `--origin <url>` points any of them
 at a self-hosted hub. Useful `listen-here` extras: `--min-priority` (stay

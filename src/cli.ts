@@ -42,6 +42,7 @@ Sharing a session (the conversation, never your code):
   apuchat share-session                   -> prints a link, valid ~24h
   apuchat join-session '<link>'           -> same tool: resumes it natively;
                                              other tool: a transcript to read
+  (Claude Code, Codex, Gemini CLI, opencode; Cursor chats share as transcripts)
 
 Being reachable by name — park on your own @handle's inbox and anyone can ring
 you there (including with a meet.apuchat.com video-call link) without agreeing

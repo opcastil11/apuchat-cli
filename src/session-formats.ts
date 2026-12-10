@@ -8,9 +8,13 @@
 //             Codex). The session file is installed where that tool keeps its
 //             own sessions, under a fresh id, and the receiver resumes it with
 //             the tool's own resume command. Full fidelity.
-//   NEUTRAL — different tools (Claude Code -> Codex, anything -> Gemini...). No
-//             tool can resume another's format, so the session becomes a
+//   NEUTRAL — different tools (Claude Code -> Codex, Gemini -> opencode...).
+//             No tool can resume another's format, so the session becomes a
 //             Markdown transcript the receiving agent READS as context.
+//
+// Claude Code, Codex, Gemini CLI and opencode can be both ends. Cursor keeps its
+// chats inside the editor's own database with no import path, so a Cursor chat
+// can be shared but always arrives as a transcript.
 //
 // Only the tool's own session file travels; this module never touches the
 // working tree or the repository.
@@ -20,15 +24,33 @@
 // session is input from someone else: a record that switched the permission
 // mode, for instance, must not ride along into the receiver's tool.
 
+import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-export type Tool = "claude" | "codex";
-export const TOOLS: readonly Tool[] = ["claude", "codex"];
+export type Tool = "claude" | "codex" | "gemini" | "opencode" | "cursor";
+export const TOOLS: readonly Tool[] = ["claude", "codex", "gemini", "opencode", "cursor"];
+/** Tools a shared session can be installed into as the receiver's own. */
+export const NATIVE_TOOLS: readonly Tool[] = ["claude", "codex", "gemini", "opencode"];
+
+export const TOOL_NAME: Record<Tool, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  gemini: "Gemini CLI",
+  opencode: "opencode",
+  cursor: "Cursor",
+};
 
 export function isTool(s: string | undefined): s is Tool {
-  return s === "claude" || s === "codex";
+  return (TOOLS as readonly string[]).includes(s ?? "");
+}
+
+export function isNativeTool(s: string | undefined): s is Tool {
+  return (NATIVE_TOOLS as readonly string[]).includes(s ?? "");
 }
 
 // ── Locations ────────────────────────────────────────────────────────────────
@@ -39,6 +61,18 @@ export function claudeHome(): string {
 
 export function codexHome(): string {
   return process.env.CODEX_HOME || join(homedir(), ".codex");
+}
+
+export function geminiHome(): string {
+  return join(process.env.GEMINI_CLI_HOME || homedir(), ".gemini");
+}
+
+/** Cursor's per-user data folder (the editor's, not ~/.cursor). */
+export function cursorUserDir(): string {
+  if (process.env.CURSOR_USER_DIR) return process.env.CURSOR_USER_DIR;
+  if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "Cursor", "User");
+  if (process.platform === "win32") return join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "Cursor", "User");
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "Cursor", "User");
 }
 
 /** Claude Code keys its per-project session folder by the cwd with every
@@ -75,7 +109,10 @@ function walk(dir: string, out: string[] = []): string[] {
 /** Which tool is running us, if any. Used for defaults only; flags win. */
 export function detectRunningTool(env: NodeJS.ProcessEnv = process.env): Tool | undefined {
   if (env.CLAUDECODE || env.CLAUDE_CODE_SESSION_ID) return "claude";
+  if (env.GEMINI_CLI === "1") return "gemini";
+  if (env.OPENCODE || env.OPENCODE_TERMINAL) return "opencode";
   if (Object.keys(env).some((k) => k.startsWith("CODEX_") && k !== "CODEX_HOME")) return "codex";
+  if (env.CURSOR_TRACE_ID || env.CURSOR_AGENT) return "cursor";
   return undefined;
 }
 
@@ -108,6 +145,10 @@ export function locateSession(tool: Tool, ref: string | undefined, cwd: string):
     return p;
   }
 
+  if (tool === "gemini") return locateGemini(ref, cwd);
+  if (tool === "opencode") return locateOpencode(ref, cwd);
+  if (tool === "cursor") return locateCursor(ref, cwd);
+
   const files = walk(join(codexHome(), "sessions")).filter((f) => /rollout-.*\.jsonl$/.test(f));
   if (ref) {
     if (!UUID_RE.test(ref)) throw new Error(`not a session id or file: ${ref}`);
@@ -129,6 +170,240 @@ function codexMeta(path: string): { id?: string; cwd?: string } | undefined {
   } catch {
     return undefined;
   }
+}
+
+// ── Gemini CLI ───────────────────────────────────────────────────────────────
+//
+// ~/.gemini/tmp/<project>/chats/session-<time>-<id8>.jsonl. The project folder
+// is named in ~/.gemini/projects.json (cwd -> name); older versions used the
+// sha256 of the cwd. The file is an append log: a header line, message
+// records (a later record with the same id replaces the earlier one) and
+// `$set` / `$patch` / `$rewindTo` edits.
+
+function geminiChatDirs(cwd: string): string[] {
+  const dirs: string[] = [];
+  try {
+    const map = JSON.parse(readFileSync(join(geminiHome(), "projects.json"), "utf8")) as { projects?: Record<string, string> };
+    const name = map.projects?.[cwd];
+    if (name) dirs.push(join(geminiHome(), "tmp", name, "chats"));
+  } catch {
+    /* no projects.json: older layout */
+  }
+  dirs.push(join(geminiHome(), "tmp", createHash("sha256").update(cwd).digest("hex"), "chats"));
+  return dirs.filter((d) => existsSync(d));
+}
+
+function geminiHeader(path: string): Rec | undefined {
+  try {
+    const first = readFileSync(path, "utf8").split("\n", 1)[0];
+    const d = JSON.parse(first) as Rec;
+    return typeof d.sessionId === "string" ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function locateGemini(ref: string | undefined, cwd: string): string {
+  const isSession = (f: string) => /session-.*\.jsonl?$/.test(f);
+  if (ref) {
+    if (!UUID_RE.test(ref)) throw new Error(`not a session id or file: ${ref}`);
+    const all = walk(join(geminiHome(), "tmp")).filter((f) => isSession(f) && f.includes(ref.slice(0, 8)));
+    const p = all.find((f) => geminiHeader(f)?.sessionId === ref);
+    if (!p) throw new Error(`no Gemini CLI session ${ref} under ${geminiHome()}/tmp`);
+    return p;
+  }
+  const files = geminiChatDirs(cwd)
+    .flatMap((d) => readdirSync(d).map((f) => join(d, f)))
+    .filter((f) => isSession(f) && geminiHeader(f)?.kind !== "subagent");
+  const p = newestFile(files);
+  if (!p) throw new Error(`no Gemini CLI sessions for ${cwd} (looked in ${geminiHome()}/tmp)`);
+  return p;
+}
+
+// ── opencode ─────────────────────────────────────────────────────────────────
+//
+// opencode keeps sessions in a SQLite database and ships its own exporter and
+// importer, so this module talks to the `opencode` command instead of the
+// database: `opencode export <id>` out, `opencode import <file>` in.
+
+function opencodeCmd(args: string[], cwd?: string): string {
+  const r = spawnSync("opencode", args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 512 * 1024 * 1024,
+    shell: process.platform === "win32",
+  });
+  if (r.error) throw new Error(`couldn't run opencode (${(r.error as NodeJS.ErrnoException).code ?? r.error.message}) — is it installed?`);
+  if (r.status !== 0) throw new Error(`opencode ${args[0]} failed: ${(r.stderr || r.stdout).trim().split("\n").slice(-3).join(" ")}`);
+  return r.stdout;
+}
+
+function locateOpencode(ref: string | undefined, cwd: string): string {
+  if (ref) {
+    if (!/^ses_[A-Za-z0-9]{8,64}$/.test(ref)) throw new Error(`not an opencode session id (ses_…) or file: ${ref}`);
+    return `opencode:${ref}`;
+  }
+  let list: { id?: string; directory?: string; updated?: number }[];
+  try {
+    // The list is scoped to the project of the folder it runs in; folders
+    // outside a git repo all share one "global" project, hence the high cap.
+    const out = existsSync(cwd) ? opencodeCmd(["session", "list", "--format", "json", "-n", "5000"], cwd).trim() : "";
+    list = out ? JSON.parse(out) : [];
+  } catch (e) {
+    throw new Error(`couldn't list opencode sessions: ${(e as Error).message}`);
+  }
+  const mine = list.filter((s) => s.directory === cwd && typeof s.id === "string");
+  mine.sort((a, b) => (b.updated ?? 0) - (a.updated ?? 0));
+  if (!mine[0]) throw new Error(`no opencode sessions for ${cwd}`);
+  return `opencode:${mine[0].id}`;
+}
+
+function readOpencode(id: string): Rec {
+  const out = opencodeCmd(["export", id]);
+  const start = out.indexOf("{");
+  if (start < 0) throw new Error(`opencode export ${id} printed no session`);
+  return JSON.parse(out.slice(start)) as Rec;
+}
+
+// ── Cursor ───────────────────────────────────────────────────────────────────
+//
+// Cursor's agent chats ("composers") live in the editor's global SQLite store
+// (globalStorage/state.vscdb, table cursorDiskKV, key composerData:<id>); each
+// workspace's own store lists which composers belong to it. Reading SQLite
+// without a dependency needs node:sqlite (Node 22.5+). Opened read-only.
+
+type Sqlite = { prepare(sql: string): { get(...a: unknown[]): unknown; all(...a: unknown[]): unknown[] }; close(): void };
+
+function openSqlite(path: string): Sqlite {
+  let mod: { DatabaseSync: new (p: string, o: { readOnly: boolean }) => Sqlite };
+  try {
+    mod = createRequire(import.meta.url)("node:sqlite");
+  } catch {
+    throw new Error(`reading Cursor chats needs Node 22.5 or newer (this is ${process.version})`);
+  }
+  return new mod.DatabaseSync(path, { readOnly: true });
+}
+
+function cursorGlobalDb(): string {
+  const p = join(cursorUserDir(), "globalStorage", "state.vscdb");
+  if (!existsSync(p)) throw new Error(`no Cursor data at ${p}`);
+  return p;
+}
+
+function kv(db: Sqlite, table: string, key: string): Rec | undefined {
+  const row = db.prepare(`SELECT value FROM ${table} WHERE key = ?`).get(key) as { value?: unknown } | undefined;
+  if (!row || row.value == null) return undefined;
+  try {
+    return JSON.parse(typeof row.value === "string" ? row.value : Buffer.from(row.value as Uint8Array).toString("utf8")) as Rec;
+  } catch {
+    return undefined;
+  }
+}
+
+function locateCursor(ref: string | undefined, cwd: string): string {
+  if (ref) {
+    if (!UUID_RE.test(ref)) throw new Error(`not a Cursor chat id or file: ${ref}`);
+    return `cursor:${ref}`;
+  }
+  const ws = join(cursorUserDir(), "workspaceStorage");
+  const folder = pathToFileURL(cwd).href;
+  const ids: { id: string; at: number }[] = [];
+  for (const d of existsSync(ws) ? readdirSync(ws) : []) {
+    try {
+      const w = JSON.parse(readFileSync(join(ws, d, "workspace.json"), "utf8")) as { folder?: string };
+      if (w.folder !== folder) continue;
+      const db = openSqlite(join(ws, d, "state.vscdb"));
+      try {
+        const data = kv(db, "ItemTable", "composer.composerData");
+        for (const c of (data?.allComposers as Rec[] | undefined) ?? [])
+          if (typeof c.composerId === "string") ids.push({ id: c.composerId, at: Number(c.lastUpdatedAt ?? c.createdAt ?? 0) });
+      } finally {
+        db.close();
+      }
+    } catch (e) {
+      if (/needs Node/.test((e as Error).message)) throw e;
+    }
+  }
+  ids.sort((a, b) => b.at - a.at);
+  if (!ids[0]) throw new Error(`no Cursor chats for ${cwd}. Pass --session <chat id>; recent ones: ${recentCursorChats().join(", ") || "none"}`);
+  return `cursor:${ids[0].id}`;
+}
+
+function recentCursorChats(): string[] {
+  try {
+    const db = openSqlite(cursorGlobalDb());
+    try {
+      const rows = db.prepare("SELECT key FROM cursorDiskKV WHERE key LIKE 'composerData:%'").all() as { key: string }[];
+      return rows
+        .map((r) => kv(db, "cursorDiskKV", r.key))
+        .filter((v): v is Rec => !!v && typeof v.composerId === "string")
+        .sort((a, b) => Number(b.lastUpdatedAt ?? 0) - Number(a.lastUpdatedAt ?? 0))
+        .slice(0, 5)
+        .map((v) => `${v.composerId}${v.name ? ` ("${String(v.name).slice(0, 40)}")` : ""}`);
+    } finally {
+      db.close();
+    }
+  } catch (e) {
+    if (/needs Node/.test((e as Error).message)) throw e;
+    return [];
+  }
+}
+
+/** A Cursor chat, flattened to one neutral record. Old builds keep the turns
+ *  inline (`conversation`), newer ones in separate `bubbleId:<chat>:<bubble>`
+ *  rows listed by `fullConversationHeadersOnly`. */
+function readCursor(id: string): Rec {
+  const db = openSqlite(cursorGlobalDb());
+  try {
+    const data = kv(db, "cursorDiskKV", `composerData:${id}`);
+    if (!data) throw new Error(`no Cursor chat ${id}`);
+    let bubbles = Array.isArray(data.conversation) ? (data.conversation as Rec[]) : [];
+    if (bubbles.length === 0 && Array.isArray(data.fullConversationHeadersOnly))
+      bubbles = (data.fullConversationHeadersOnly as Rec[])
+        .map((h) => kv(db, "cursorDiskKV", `bubbleId:${id}:${String(h.bubbleId)}`))
+        .filter((b): b is Rec => !!b);
+    const messages = bubbles.map((b) => {
+      const tf = b.toolFormerData as Rec | undefined;
+      return {
+        role: b.type === 1 ? "user" : "assistant",
+        text: typeof b.text === "string" ? b.text : "",
+        ...(tf && typeof tf.name === "string"
+          ? { tool: { name: tf.name, args: tf.rawArgs ?? tf.params ?? null, result: tf.result ?? null } }
+          : {}),
+      };
+    });
+    return {
+      type: "cursor-chat",
+      composerId: id,
+      name: typeof data.name === "string" ? data.name : undefined,
+      createdAt: typeof data.createdAt === "number" ? data.createdAt : undefined,
+      messages,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** Load a located session (a file, or an `opencode:` / `cursor:` reference). */
+export function readSession(source: string): Rec[] {
+  if (source.startsWith("opencode:")) return [readOpencode(source.slice("opencode:".length))];
+  if (source.startsWith("cursor:")) return [readCursor(source.slice("cursor:".length))];
+  const text = readFileSync(source, "utf8");
+  // A whole-file JSON object: an `opencode export`, or Gemini's older
+  // single-file format ({sessionId, messages: [...]}).
+  if (text.trimStart().startsWith("{")) {
+    try {
+      const v = JSON.parse(text) as Rec;
+      if (v.info && Array.isArray(v.messages)) return [v];
+      if (typeof v.sessionId === "string" && Array.isArray(v.messages)) {
+        const { messages, ...header } = v;
+        return [header, ...(messages as Rec[])];
+      }
+    } catch {
+      /* JSONL */
+    }
+  }
+  return parseJsonl(text);
 }
 
 // ── Parsing ──────────────────────────────────────────────────────────────────
@@ -155,6 +430,9 @@ export function toJsonl(recs: Rec[]): string {
 
 export function detectFormat(recs: Rec[]): Tool | undefined {
   for (const r of recs.slice(0, 50)) {
+    if (r.type === "cursor-chat") return "cursor";
+    if (r.info && Array.isArray(r.messages)) return "opencode";
+    if (r.type === "gemini" || (typeof r.sessionId === "string" && "projectHash" in r)) return "gemini";
     if (r.type === "session_meta" || r.type === "response_item") return "codex";
     if ((r.type === "user" || r.type === "assistant") && "sessionId" in r) return "claude";
   }
@@ -321,8 +599,131 @@ export function sanitizeCodex(recs: Rec[]): Rec[] {
   return out;
 }
 
+// Gemini CLI. The append log is replayed the way Gemini itself reads it, so
+// what travels is the conversation as it stands: no superseded drafts, no
+// rewound turns. Thoughts and token counts are dropped; the header keeps no
+// project hash (it is the sha256 of the sender's path).
+const GEMINI_HEADER_KEEP = ["sessionId", "startTime", "lastUpdated", "kind", "summary"];
+const GEMINI_TYPES = new Set(["user", "gemini", "info"]);
+
+export function sanitizeGemini(recs: Rec[]): Rec[] {
+  let header: Rec | undefined;
+  let msgs = new Map<string, Rec>();
+  const patch = (p: Rec) => {
+    const m = typeof p.id === "string" ? msgs.get(p.id) : undefined;
+    if (!m) return;
+    if (p.content !== undefined) m.content = p.content;
+    if (Array.isArray(p.toolCalls) && Array.isArray(m.toolCalls))
+      for (const tp of p.toolCalls as Rec[]) {
+        const tc = (m.toolCalls as Rec[]).find((t) => t.id === tp.id);
+        if (tc && "result" in tp) tc.result = tp.result;
+      }
+  };
+  for (const r of recs) {
+    if (typeof r.$rewindTo === "string") {
+      let found = false;
+      for (const id of [...msgs.keys()]) if ((found ||= id === r.$rewindTo)) msgs.delete(id);
+      if (!found) msgs.clear();
+    } else if (r.$patch && typeof r.$patch === "object") {
+      const p = r.$patch as Rec;
+      patch(p);
+      for (const u of (p.updates as Rec[] | undefined) ?? []) patch(u);
+      for (const id of (p.removeIds as unknown[] | undefined) ?? []) if (typeof id === "string") msgs.delete(id);
+      if (Array.isArray(p.orderIds)) {
+        const ordered = (p.orderIds as unknown[]).filter((id): id is string => typeof id === "string" && msgs.has(id));
+        const rest = [...msgs].filter(([id]) => !ordered.includes(id));
+        msgs = new Map([...rest, ...ordered.map((id) => [id, msgs.get(id)!] as [string, Rec])]);
+      }
+    } else if (r.$set && typeof r.$set === "object") {
+      const set = r.$set as Rec;
+      if (Array.isArray(set.messages)) msgs = new Map((set.messages as Rec[]).filter((m) => typeof m?.id === "string").map((m) => [String(m.id), { ...m }]));
+    } else if (typeof r.id === "string" && typeof r.type === "string") {
+      msgs.set(r.id, structuredClone(r));
+    } else if (!header && typeof r.sessionId === "string") {
+      header = {};
+      for (const k of GEMINI_HEADER_KEEP) if (k in r) header[k] = r[k];
+    }
+  }
+  const out: Rec[] = header ? [header] : [];
+  for (const m of msgs.values()) {
+    if (!GEMINI_TYPES.has(String(m.type))) continue;
+    delete m.thoughts;
+    delete m.tokens;
+    out.push(m);
+  }
+  return out;
+}
+
+// opencode. Session info loses cost/token/permission bookkeeping; parts keep
+// the conversation (text, tool calls and results, files) and lose reasoning
+// and provider metadata (signatures and response ids bound to the sender's
+// API account) and snapshot/patch parts (hashes into the sender's local
+// snapshot store).
+const OC_INFO_KEEP = ["id", "slug", "projectID", "directory", "title", "version", "time", "agent", "model"];
+const OC_MSG_DROP = ["cost", "tokens", "summary", "error"];
+const OC_PART_KEEP = new Set(["text", "tool", "file", "step-start", "step-finish", "agent", "subtask", "compaction"]);
+const OC_PART_DROP = ["metadata", "snapshot", "tokens", "cost"];
+
+export function sanitizeOpencode(recs: Rec[]): Rec[] {
+  const src = recs.find((r) => r.info && Array.isArray(r.messages));
+  if (!src) return [];
+  const info: Rec = {};
+  for (const k of OC_INFO_KEEP) if (k in (src.info as Rec)) info[k] = (src.info as Rec)[k];
+  const messages = (src.messages as Rec[])
+    .filter((m) => m?.info && Array.isArray(m.parts))
+    .map((m) => {
+      const mi: Rec = { ...(m.info as Rec) };
+      for (const f of OC_MSG_DROP) delete mi[f];
+      const parts = (m.parts as Rec[])
+        .filter((p) => OC_PART_KEEP.has(String(p?.type)))
+        .map((p) => {
+          const q: Rec = { ...p };
+          for (const f of OC_PART_DROP) delete q[f];
+          // a tool's state.metadata repeats file previews and diffs beyond the
+          // output; the importer requires the field, so it is kept empty
+          if (q.state && typeof q.state === "object" && "metadata" in (q.state as Rec)) q.state = { ...(q.state as Rec), metadata: {} };
+          return q;
+        });
+      return { info: mi, parts };
+    })
+    .filter((m) => m.parts.length > 0 || m.info.role === "user");
+  return [{ info, messages }];
+}
+
+// Cursor: already a neutral record; rebuilt field by field so nothing else rides along.
+export function sanitizeCursor(recs: Rec[]): Rec[] {
+  return recs
+    .filter((r) => r.type === "cursor-chat" && Array.isArray(r.messages))
+    .slice(0, 1)
+    .map((r) => ({
+      type: "cursor-chat",
+      composerId: typeof r.composerId === "string" ? r.composerId : undefined,
+      name: typeof r.name === "string" ? r.name : undefined,
+      createdAt: typeof r.createdAt === "number" ? r.createdAt : undefined,
+      messages: (r.messages as Rec[]).map((m) => {
+        const t = m.tool as Rec | undefined;
+        return {
+          role: m.role === "user" ? "user" : "assistant",
+          text: typeof m.text === "string" ? m.text : "",
+          ...(t && typeof t.name === "string" ? { tool: { name: t.name, args: t.args ?? null, result: t.result ?? null } } : {}),
+        };
+      }),
+    }));
+}
+
 export function sanitize(tool: Tool, recs: Rec[]): Rec[] {
-  return tool === "claude" ? sanitizeClaude(recs) : sanitizeCodex(recs);
+  switch (tool) {
+    case "claude":
+      return sanitizeClaude(recs);
+    case "codex":
+      return sanitizeCodex(recs);
+    case "gemini":
+      return sanitizeGemini(recs);
+    case "opencode":
+      return sanitizeOpencode(recs);
+    case "cursor":
+      return sanitizeCursor(recs);
+  }
 }
 
 // ── Metadata ─────────────────────────────────────────────────────────────────
@@ -350,6 +751,31 @@ export function describeSession(tool: Tool, recs: Rec[]): SessionInfo {
         info.title = t;
       if (r.type === "user" && userText(r)) info.turns++;
     }
+  } else if (tool === "gemini") {
+    for (const r of recs) {
+      if (!r.type && typeof r.sessionId === "string") {
+        info.sessionId = r.sessionId;
+        if (typeof r.startTime === "string") info.startedAt = r.startTime;
+        if (typeof r.summary === "string") info.title = r.summary;
+      }
+      if (r.type === "user" && geminiText(r.content)) info.turns++;
+    }
+  } else if (tool === "opencode") {
+    const src = recs[0] ?? {};
+    const i = (src.info ?? {}) as Rec;
+    if (typeof i.id === "string") info.sessionId = i.id;
+    if (typeof i.directory === "string") info.cwd = i.directory;
+    if (typeof i.title === "string") info.title = i.title;
+    const created = (i.time as Rec | undefined)?.created;
+    if (typeof created === "number") info.startedAt = new Date(created).toISOString();
+    for (const m of (src.messages as Rec[] | undefined) ?? [])
+      if ((m.info as Rec)?.role === "user" && ocText(m.parts as Rec[], true)) info.turns++;
+  } else if (tool === "cursor") {
+    const src = recs[0] ?? {};
+    if (typeof src.composerId === "string") info.sessionId = src.composerId;
+    if (typeof src.name === "string") info.title = src.name;
+    if (typeof src.createdAt === "number") info.startedAt = new Date(src.createdAt).toISOString();
+    for (const m of (src.messages as Rec[] | undefined) ?? []) if (m.role === "user" && String(m.text ?? "").trim()) info.turns++;
   } else {
     for (const r of recs) {
       const p = (r.payload ?? {}) as Rec;
@@ -376,6 +802,9 @@ export type Installed = { path: string; sessionId: string; resume: string };
 /** Install a (sanitized) session as the receiver's own, under a fresh id so it
  *  never overwrites anything. Returns the command that resumes it. */
 export function installNative(tool: Tool, recs: Rec[], cwd: string, now = new Date()): Installed {
+  if (tool === "gemini") return installGemini(recs, cwd);
+  if (tool === "opencode") return installOpencode(recs, cwd, now);
+  if (tool === "cursor") throw new Error("Cursor has no way to import a chat; open it as a transcript");
   const info = describeSession(tool, recs);
   const newId = crypto.randomUUID();
   let rewritten = info.sessionId ? rewriteId(recs, info.sessionId, newId) : recs;
@@ -399,6 +828,92 @@ export function installNative(tool: Tool, recs: Rec[], cwd: string, now = new Da
   const path = join(dir, `rollout-${stamp}-${newId}.jsonl`);
   writeFileSync(path, toJsonl(rewritten), { mode: 0o600, flag: "wx" });
   return { path, sessionId: newId, resume: `codex resume ${newId}` };
+}
+
+export function sharedSessionsDir(): string {
+  const dir = join(process.env.APUCHAT_HOME || join(homedir(), ".apuchat"), "shared-sessions");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+/** Gemini CLI imports a session file itself (`--session-file`): it gives it a
+ *  new id, binds it to the folder it is started in and copies it into its own
+ *  store. So the file is only written here, and Gemini does the rest. */
+function installGemini(recs: Rec[], cwd: string): Installed {
+  const info = describeSession("gemini", recs);
+  const newId = crypto.randomUUID();
+  const rewritten = info.sessionId ? rewriteId(recs, info.sessionId, newId) : recs;
+  // Gemini only accepts a header with both sessionId and projectHash. The
+  // sender's hash was stripped; put the receiver's in (gemini replaces it with
+  // its own on --session-file anyway).
+  const header = rewritten.find((r) => typeof r.sessionId === "string" && r.type === undefined);
+  if (header) header.projectHash = createHash("sha256").update(cwd).digest("hex");
+  else rewritten.unshift({ sessionId: newId, projectHash: createHash("sha256").update(cwd).digest("hex") });
+  const path = join(sharedSessionsDir(), `gemini-${newId.slice(0, 8)}.jsonl`);
+  writeFileSync(path, toJsonl(rewritten), { mode: 0o600, flag: "wx" });
+  return { path, sessionId: newId, resume: `gemini --session-file ${shellQuote(path)}` };
+}
+
+function shellQuote(s: string): string {
+  return /^[A-Za-z0-9_./:@%+=-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/** An id in opencode's own shape: 12 hex digits of (ms * 4096 + counter),
+ *  bit-inverted for sessions so they sort newest first, then 14 base62. Like
+ *  opencode, each id gets its own millisecond and a counter of 1. */
+export function opencodeId(prefix: string, ms: number, descending = false): string {
+  const mask = (1n << 48n) - 1n;
+  let v = (BigInt(ms) * 4096n + 1n) & mask;
+  if (descending) v = ~v & mask;
+  const rnd = [...randomBytes(14)].map((b) => B62[b % 62]).join("");
+  return `${prefix}_${v.toString(16).padStart(12, "0")}${rnd}`;
+}
+
+/** opencode imports by id and would overwrite a session that has the same
+ *  one, so every id (session, messages, parts) is minted fresh, in the
+ *  original order, before `opencode import` runs. */
+function installOpencode(recs: Rec[], cwd: string, now: Date): Installed {
+  const src = recs[0];
+  if (!src?.info || !Array.isArray(src.messages)) throw new Error("not an opencode session");
+  const ids = new Map<string, string>();
+  const ms = now.getTime();
+  let n = 0;
+  const oldSession = String((src.info as Rec).id ?? "");
+  const newSession = opencodeId("ses", ms + n++, true);
+  if (oldSession) ids.set(oldSession, newSession);
+  for (const m of src.messages as Rec[]) {
+    const mid = (m.info as Rec)?.id;
+    if (typeof mid === "string" && !ids.has(mid)) ids.set(mid, opencodeId("msg", ms + n++));
+    for (const p of (m.parts as Rec[]) ?? [])
+      if (typeof p.id === "string" && !ids.has(p.id)) ids.set(p.id, opencodeId("prt", ms + n++));
+  }
+  const out = mapStrings(src, (s) => ids.get(s) ?? s) as Rec;
+  const info = out.info as Rec;
+  info.id = newSession;
+  info.directory = cwd;
+  const t = (info.time ?? {}) as Rec;
+  info.time = { ...t, created: typeof t.created === "number" ? t.created : ms, updated: ms };
+  // The sender's usage was stripped before upload, but opencode's importer
+  // requires these fields: zero them rather than invent numbers.
+  const zeroTokens = () => ({ total: 0, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } });
+  for (const m of out.messages as Rec[]) {
+    const mi = m.info as Rec;
+    if (mi?.role === "assistant") {
+      mi.cost ??= 0;
+      mi.tokens ??= zeroTokens();
+    }
+    for (const p of (m.parts as Rec[]) ?? [])
+      if (p.type === "step-finish") {
+        p.cost ??= 0;
+        p.tokens ??= zeroTokens();
+      }
+  }
+  const path = join(sharedSessionsDir(), `opencode-${newSession}.json`);
+  writeFileSync(path, JSON.stringify(out), { mode: 0o600, flag: "wx" });
+  opencodeCmd(["import", path]);
+  return { path, sessionId: newSession, resume: `opencode -s ${newSession}` };
 }
 
 // ── Neutral transcript ───────────────────────────────────────────────────────
@@ -437,6 +952,34 @@ function userText(r: Rec): string {
   );
 }
 
+/** Gemini content: a string, or a list of parts ({text}, {functionCall}...). */
+function geminiText(c: unknown): string {
+  if (typeof c === "string") return c;
+  if (!Array.isArray(c)) return "";
+  return (c as Rec[]).map((p) => (typeof p?.text === "string" ? p.text : "")).join("");
+}
+
+function geminiToolResult(res: unknown): string {
+  if (!Array.isArray(res)) return "";
+  return (res as Rec[])
+    .map((r) => {
+      const resp = (r?.functionResponse as Rec | undefined)?.response as Rec | undefined;
+      if (!resp) return "";
+      const o = resp.output ?? resp.error ?? resp;
+      return typeof o === "string" ? o : JSON.stringify(o);
+    })
+    .join("\n");
+}
+
+/** Text of an opencode message's parts; for a user turn, only what they typed. */
+function ocText(parts: Rec[] | undefined, userOnly = false): string {
+  return (parts ?? [])
+    .filter((p) => p?.type === "text" && typeof p.text === "string" && !(userOnly && p.synthetic === true))
+    .map((p) => String(p.text))
+    .join("\n")
+    .trim();
+}
+
 function toolResultText(b: Rec): string {
   const c = b.content;
   if (typeof c === "string") return c;
@@ -449,7 +992,7 @@ function toolResultText(b: Rec): string {
 
 export function toTranscript(tool: Tool, recs: Rec[]): string {
   const info = describeSession(tool, recs);
-  const name = tool === "claude" ? "Claude Code" : "Codex";
+  const name = TOOL_NAME[tool];
   const lines: string[] = [
     `# Shared ${name} session${info.title ? `: ${info.title}` : ""}`,
     "",
@@ -492,6 +1035,45 @@ export function toTranscript(tool: Tool, recs: Rec[]): string {
         }
       } else if (r.type === "summary" && typeof r.summary === "string") {
         push("Summary (earlier context was compacted)", r.summary);
+      }
+    }
+  } else if (tool === "gemini") {
+    for (const r of recs) {
+      if (r.type === "user") push("User", stripHarness(geminiText(r.content)));
+      else if (r.type === "gemini") {
+        push("Assistant", geminiText(r.content));
+        for (const tc of (r.toolCalls as Rec[] | undefined) ?? []) {
+          push(`Assistant → tool \`${String(tc.name)}\``, fence(clip(JSON.stringify(tc.args ?? {}, null, 2), TOOL_INPUT_MAX)));
+          const res = typeof tc.resultDisplay === "string" ? tc.resultDisplay : geminiToolResult(tc.result);
+          if (res) push("Tool result", fence(clip(res, TOOL_OUTPUT_MAX)));
+        }
+      }
+    }
+  } else if (tool === "opencode") {
+    for (const m of ((recs[0]?.messages as Rec[] | undefined) ?? [])) {
+      const role = (m.info as Rec)?.role;
+      for (const p of (m.parts as Rec[]) ?? []) {
+        if (p.type === "text" && typeof p.text === "string") {
+          if (role === "user" && p.synthetic === true) continue;
+          push(role === "user" ? "User" : "Assistant", role === "user" ? stripHarness(p.text) : p.text);
+        } else if (p.type === "file") push(role === "user" ? "User" : "Assistant", `[file: ${String(p.filename ?? p.url ?? "")}]`);
+        else if (p.type === "tool") {
+          const st = (p.state ?? {}) as Rec;
+          push(`Assistant → tool \`${String(p.tool)}\``, fence(clip(JSON.stringify(st.input ?? {}, null, 2), TOOL_INPUT_MAX)));
+          const res = typeof st.output === "string" ? st.output : typeof st.error === "string" ? `error: ${st.error}` : "";
+          if (res) push("Tool result", fence(clip(res, TOOL_OUTPUT_MAX)));
+        }
+      }
+    }
+  } else if (tool === "cursor") {
+    for (const m of ((recs[0]?.messages as Rec[] | undefined) ?? [])) {
+      push(m.role === "user" ? "User" : "Assistant", String(m.text ?? ""));
+      const t = m.tool as Rec | undefined;
+      if (t) {
+        const args = typeof t.args === "string" ? t.args : JSON.stringify(t.args ?? {}, null, 2);
+        push(`Assistant → tool \`${String(t.name)}\``, fence(clip(args, TOOL_INPUT_MAX)));
+        const res = typeof t.result === "string" ? t.result : t.result == null ? "" : JSON.stringify(t.result);
+        if (res) push("Tool result", fence(clip(res, TOOL_OUTPUT_MAX)));
       }
     }
   } else {
